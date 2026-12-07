@@ -2,7 +2,7 @@
 
 import React, { useState } from "react";
 import { useRouter } from "next/navigation";
-import { FileSpreadsheet, Lock, Mail, ShieldCheck } from "lucide-react";
+import { FileSpreadsheet, Lock } from "lucide-react";
 import { Button, Card, Input } from "@/components/ui";
 
 export default function LoginPage() {
@@ -34,17 +34,6 @@ export default function LoginPage() {
     } finally {
       setLoading(false);
     }
-  }
-
-  function fillCredentials(role: "admin" | "staff") {
-    if (role === "admin") {
-      setEmail("admin@compclaim.local");
-      setPassword("Admin123!");
-    } else {
-      setEmail("staff@compclaim.local");
-      setPassword("Staff123!");
-    }
-    setError(null);
   }
 
   return (
@@ -104,37 +93,6 @@ export default function LoginPage() {
               {loading ? "Signing in..." : "Sign In"}
             </Button>
           </form>
-
-          <div className="mt-6 border-t border-slate-100 pt-4">
-            <p className="mb-2.5 flex items-center gap-1.5 text-xs font-semibold text-slate-500">
-              <ShieldCheck className="h-3.5 w-3.5 text-navy-700" />
-              Quick Demo Credentials
-            </p>
-            <div className="grid grid-cols-2 gap-2">
-              <button
-                type="button"
-                onClick={() => fillCredentials("admin")}
-                className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-left text-xs hover:border-navy-300 hover:bg-navy-50"
-              >
-                <div className="font-semibold text-navy-900">Admin Demo</div>
-                <div className="truncate text-[11px] text-slate-500">
-                  <Mail className="mr-1 inline h-3 w-3" />
-                  admin@compclaim.local
-                </div>
-              </button>
-              <button
-                type="button"
-                onClick={() => fillCredentials("staff")}
-                className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-left text-xs hover:border-navy-300 hover:bg-navy-50"
-              >
-                <div className="font-semibold text-navy-900">Staff Demo</div>
-                <div className="truncate text-[11px] text-slate-500">
-                  <Mail className="mr-1 inline h-3 w-3" />
-                  staff@compclaim.local
-                </div>
-              </button>
-            </div>
-          </div>
         </Card>
       </div>
     </div>
