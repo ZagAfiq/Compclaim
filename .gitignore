@@ -1,0 +1,11 @@
+node_modules
+.next
+.test-dist
+out
+build
+.env
+.env.local
+data/*.db
+data/*.db-wal
+data/*.db-shm
+npm-debug.log*
