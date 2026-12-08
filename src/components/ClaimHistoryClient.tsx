@@ -19,12 +19,14 @@ export function ClaimHistoryClient({
   initialTotal,
   availableYears,
   categories,
+  allowStaffCancelOwn = false,
 }: {
   user: UserProfile;
   initialRows: ClaimHistoryRow[];
   initialTotal: number;
   availableYears: number[];
   categories: Category[];
+  allowStaffCancelOwn?: boolean;
 }) {
   const isAdmin = user.role === "admin";
   const [rows, setRows] = useState<ClaimHistoryRow[]>(initialRows);
@@ -50,6 +52,7 @@ export function ClaimHistoryClient({
     reason: "",
   });
   const [actionError, setActionError] = useState<string | null>(null);
+  const [feedback, setFeedback] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   async function fetchHistory(nextPage = 1) {
@@ -92,9 +95,10 @@ export function ClaimHistoryClient({
 
   async function submitAction(e: React.FormEvent) {
     e.preventDefault();
-    if (!actionRow) return;
+    if (!actionRow || saving) return;
     setSaving(true);
     setActionError(null);
+    setFeedback(null);
     try {
       const payload =
         actionMode === "cancel"
@@ -118,7 +122,13 @@ export function ClaimHistoryClient({
         setActionError(json.error || "Failed to update claim");
         return;
       }
+      const ref = actionRow.reference;
       setActionRow(null);
+      setFeedback(
+        actionMode === "cancel"
+          ? `Claim ${ref} has been cancelled and its shared yearly balance recalculated.`
+          : `Claim ${ref} has been corrected and audited.`
+      );
       await fetchHistory(page);
     } finally {
       setSaving(false);
@@ -134,6 +144,18 @@ export function ClaimHistoryClient({
       subtitle="Searchable historical claims with preserved unit price snapshots and auditable Admin corrections"
     >
       <div className="space-y-4">
+        {feedback && (
+          <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-800">
+            <span>{feedback}</span>
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              className="text-emerald-600 hover:text-emerald-900"
+            >
+              ✕
+            </button>
+          </div>
+        )}
         <Card className="p-4">
           <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-6">
             <div className="relative lg:col-span-2">
@@ -278,26 +300,31 @@ export function ClaimHistoryClient({
                           >
                             <Eye className="h-3.5 w-3.5" />
                           </Button>
-                          {isAdmin && r.status === "active" && (
-                            <>
-                              <Button
-                                size="sm"
-                                variant="outline"
-                                onClick={() => openAction(r, "correct")}
-                                title="Correct Claim"
-                              >
-                                <Edit2 className="h-3.5 w-3.5" />
-                              </Button>
-                              <Button
-                                size="sm"
-                                variant="danger"
-                                onClick={() => openAction(r, "cancel")}
-                                title="Cancel / Void Claim"
-                              >
-                                <Ban className="h-3.5 w-3.5" />
-                              </Button>
-                            </>
-                          )}
+                          {r.status === "active" &&
+                            (isAdmin ||
+                              (allowStaffCancelOwn &&
+                                r.created_by === user.id)) && (
+                              <>
+                                {isAdmin && (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => openAction(r, "correct")}
+                                    title="Correct Claim"
+                                  >
+                                    <Edit2 className="h-3.5 w-3.5" />
+                                  </Button>
+                                )}
+                                <Button
+                                  size="sm"
+                                  variant="danger"
+                                  onClick={() => openAction(r, "cancel")}
+                                  title="Cancel Claim"
+                                >
+                                  <Ban className="h-3.5 w-3.5" /> Cancel
+                                </Button>
+                              </>
+                            )}
                         </div>
                       </td>
                     </tr>

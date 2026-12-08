@@ -10,6 +10,7 @@ import {
   validateClaimRequest,
 } from "./calculations";
 import { getMongoClient, getMongoDb } from "./mongodb";
+import { DomainError } from "./errors";
 import type {
   AuditLogRecord,
   Category,
@@ -515,40 +516,191 @@ export async function updateUser(
   actor: UserProfile
 ): Promise<UserProfile> {
   const db = await ensureInitialized();
-  const existing = await getUserById(targetId);
-  if (!existing) throw new Error("User not found");
+  const client = await getMongoClient();
 
-  const nextName = input.full_name ?? existing.full_name;
-  const nextRole = input.role ?? existing.role;
-  const nextActive = input.is_active ?? existing.is_active;
-
-  const updateSet: Partial<ProfileDoc> = {
-    full_name: nextName,
-    role: nextRole,
-    is_active: nextActive,
-  };
-  if (input.password) {
-    updateSet.password_hash = hashPasswordInline(input.password);
+  if (targetId === actor.id) {
+    if (input.is_active === false) {
+      throw new DomainError("You cannot deactivate your own account.", 400, "SELF_ACTION");
+    }
+    if (input.role && input.role !== "admin") {
+      throw new DomainError("You cannot remove your own Admin role.", 400, "SELF_ACTION");
+    }
   }
 
-  await db
-    .collection<ProfileDoc>("profiles")
-    .updateOne({ id: targetId }, { $set: updateSet });
+  const session = client.startSession();
+  let previousRole: UserRole = "staff";
+  let previousActive = true;
+  let nextRole: UserRole = "staff";
+  let nextActive = true;
 
-  await writeAuditLog(db, {
-    userId: actor.id,
-    userName: actor.full_name,
-    action: "USER_UPDATED",
-    recordType: "profile",
-    recordId: String(targetId),
-    details: {
-      previous_role: existing.role,
-      new_role: nextRole,
-      previous_active: existing.is_active,
-      new_active: nextActive,
-    },
-  });
+  try {
+    await session.withTransaction(async () => {
+      const existing = await db
+        .collection<ProfileDoc>("profiles")
+        .findOne({ id: targetId }, { session, projection: { _id: 0, password_hash: 0 } });
+      if (!existing) {
+        throw new DomainError("User not found", 404, "NOT_FOUND");
+      }
+
+      previousRole = existing.role;
+      previousActive = Boolean(existing.is_active);
+
+      const nextName = input.full_name ?? existing.full_name;
+      nextRole = input.role ?? existing.role;
+      nextActive = input.is_active ?? Boolean(existing.is_active);
+
+      const wasActiveAdmin = existing.role === "admin" && Boolean(existing.is_active);
+      const remainsActiveAdmin = nextRole === "admin" && nextActive;
+
+      if (wasActiveAdmin && !remainsActiveAdmin) {
+        // Serialize concurrent Admin roster mutations so the last active Admin is preserved.
+        await db.collection<CounterDoc>("counters").findOneAndUpdate(
+          { _id: "admin_roster_lock" },
+          { $inc: { seq: 1 } },
+          { upsert: true, session }
+        );
+        const otherActiveAdmins = await db
+          .collection<ProfileDoc>("profiles")
+          .countDocuments(
+            { role: "admin", is_active: true, id: { $ne: targetId } },
+            { session }
+          );
+        if (otherActiveAdmins === 0) {
+          throw new DomainError(
+            "Cannot deactivate or demote the last active Admin.",
+            409,
+            "LAST_ADMIN"
+          );
+        }
+      }
+
+      const updateSet: Partial<ProfileDoc> = {
+        full_name: nextName,
+        role: nextRole,
+        is_active: nextActive,
+      };
+      if (input.password) {
+        updateSet.password_hash = hashPasswordInline(input.password);
+      }
+
+      await db
+        .collection<ProfileDoc>("profiles")
+        .updateOne({ id: targetId }, { $set: updateSet }, { session });
+
+      await writeAuditLog(
+        db,
+        {
+          userId: actor.id,
+          userName: actor.full_name,
+          action:
+            previousActive && !nextActive ? "USER_DEACTIVATED" : "USER_UPDATED",
+          recordType: "profile",
+          recordId: String(targetId),
+          details: {
+            email: existing.email,
+            previous_role: previousRole,
+            new_role: nextRole,
+            previous_active: previousActive,
+            new_active: nextActive,
+          },
+        },
+        session
+      );
+    });
+  } finally {
+    await session.endSession();
+  }
+
   return (await getUserById(targetId))!;
+}
+
+export async function deleteUser(
+  targetId: number,
+  actor: UserProfile
+): Promise<void> {
+  const db = await ensureInitialized();
+  const client = await getMongoClient();
+
+  if (targetId === actor.id) {
+    throw new DomainError(
+      "You cannot delete your own account.",
+      400,
+      "SELF_ACTION"
+    );
+  }
+
+  const session = client.startSession();
+  try {
+    await session.withTransaction(async () => {
+      const existing = await db
+        .collection<ProfileDoc>("profiles")
+        .findOne({ id: targetId }, { session, projection: { _id: 0, password_hash: 0 } });
+      if (!existing) {
+        throw new DomainError("User not found", 404, "NOT_FOUND");
+      }
+
+      if (existing.role === "admin" && Boolean(existing.is_active)) {
+        await db.collection<CounterDoc>("counters").findOneAndUpdate(
+          { _id: "admin_roster_lock" },
+          { $inc: { seq: 1 } },
+          { upsert: true, session }
+        );
+        const otherActiveAdmins = await db
+          .collection<ProfileDoc>("profiles")
+          .countDocuments(
+            { role: "admin", is_active: true, id: { $ne: targetId } },
+            { session }
+          );
+        if (otherActiveAdmins === 0) {
+          throw new DomainError(
+            "Cannot delete the last active Admin.",
+            409,
+            "LAST_ADMIN"
+          );
+        }
+      }
+
+      const [claimRefs, importRefs, auditRefs] = await Promise.all([
+        db
+          .collection("claims")
+          .countDocuments(
+            { $or: [{ created_by: targetId }, { cancelled_by: targetId }] },
+            { session }
+          ),
+        db
+          .collection("import_batches")
+          .countDocuments({ uploaded_by: targetId }, { session }),
+        db
+          .collection("audit_logs")
+          .countDocuments({ user_id: targetId }, { session }),
+      ]);
+
+      if (claimRefs > 0 || importRefs > 0 || auditRefs > 0) {
+        throw new DomainError(
+          `Cannot delete user "${existing.full_name}" because they are referenced by ${claimRefs} claim(s), ${importRefs} import batch(es), and ${auditRefs} audit log(s). You can deactivate their account instead.`,
+          409,
+          "HAS_DEPENDENCIES",
+          true
+        );
+      }
+
+      await db.collection("profiles").deleteOne({ id: targetId }, { session });
+      await writeAuditLog(
+        db,
+        {
+          userId: actor.id,
+          userName: actor.full_name,
+          action: "USER_DELETED",
+          recordType: "profile",
+          recordId: String(targetId),
+          details: { full_name: existing.full_name, email: existing.email, role: existing.role },
+        },
+        session
+      );
+    });
+  } finally {
+    await session.endSession();
+  }
 }
 
 // ==================== SETTINGS ====================
@@ -672,7 +824,10 @@ export async function updateCategory(
   await writeAuditLog(db, {
     userId: actor.id,
     userName: actor.full_name,
-    action: "CATEGORY_UPDATED",
+    action:
+      existing.status === "active" && input.status === "inactive"
+        ? "CATEGORY_DEACTIVATED"
+        : "CATEGORY_UPDATED",
     recordType: "category",
     recordId: String(id),
     details: { before: existing, after: input },
@@ -680,6 +835,60 @@ export async function updateCategory(
   return (await db
     .collection<Category>("categories")
     .findOne({ id }, { projection: { _id: 0 } }))!;
+}
+
+export async function deleteCategory(
+  id: number,
+  actor: UserProfile
+): Promise<void> {
+  const db = await ensureInitialized();
+  const client = await getMongoClient();
+  const session = client.startSession();
+
+  try {
+    await session.withTransaction(async () => {
+      const existing = await db
+        .collection<Category>("categories")
+        .findOne({ id }, { session, projection: { _id: 0 } });
+      if (!existing) {
+        throw new DomainError("Category not found", 404, "NOT_FOUND");
+      }
+
+      const [compCount, modelCount] = await Promise.all([
+        db
+          .collection("components")
+          .countDocuments({ category_id: id }, { session }),
+        db
+          .collection("equipment_models")
+          .countDocuments({ category_id: id }, { session }),
+      ]);
+
+      if (compCount > 0 || modelCount > 0) {
+        throw new DomainError(
+          `Cannot delete category "${existing.name}" because it is referenced by ${compCount} component(s) and ${modelCount} equipment model(s). Deactivate it instead.`,
+          409,
+          "HAS_DEPENDENCIES",
+          true
+        );
+      }
+
+      await db.collection("categories").deleteOne({ id }, { session });
+      await writeAuditLog(
+        db,
+        {
+          userId: actor.id,
+          userName: actor.full_name,
+          action: "CATEGORY_DELETED",
+          recordType: "category",
+          recordId: String(id),
+          details: { name: existing.name },
+        },
+        session
+      );
+    });
+  } finally {
+    await session.endSession();
+  }
 }
 
 // ==================== EQUIPMENT MODELS ====================
@@ -750,6 +959,12 @@ export async function updateEquipmentModel(
   actor: UserProfile
 ): Promise<EquipmentModel> {
   const db = await ensureInitialized();
+  const existing = await db
+    .collection<EquipmentModel>("equipment_models")
+    .findOne({ id }, { projection: { _id: 0 } });
+  if (!existing) {
+    throw new DomainError("Equipment model not found", 404, "NOT_FOUND");
+  }
   await db.collection("equipment_models").updateOne(
     { id },
     {
@@ -764,10 +979,13 @@ export async function updateEquipmentModel(
   await writeAuditLog(db, {
     userId: actor.id,
     userName: actor.full_name,
-    action: "EQUIPMENT_MODEL_UPDATED",
+    action:
+      existing.status === "active" && input.status === "inactive"
+        ? "EQUIPMENT_MODEL_DEACTIVATED"
+        : "EQUIPMENT_MODEL_UPDATED",
     recordType: "equipment_model",
     recordId: String(id),
-    details: input,
+    details: { before: existing, after: input },
   });
   const model = await db
     .collection<EquipmentModel>("equipment_models")
@@ -782,6 +1000,67 @@ export async function updateEquipmentModel(
     category_name: cat?.name || "",
     is_ber_model: Boolean(model!.is_ber_model),
   };
+}
+
+export async function deleteEquipmentModel(
+  id: number,
+  actor: UserProfile
+): Promise<void> {
+  const db = await ensureInitialized();
+  const client = await getMongoClient();
+  const session = client.startSession();
+
+  try {
+    await session.withTransaction(async () => {
+      const existing = await db
+        .collection<EquipmentModel>("equipment_models")
+        .findOne({ id }, { session, projection: { _id: 0 } });
+      if (!existing) {
+        throw new DomainError("Equipment model not found", 404, "NOT_FOUND");
+      }
+
+      const [compRefs, claimRefs, itemRefs] = await Promise.all([
+        db
+          .collection("components")
+          .countDocuments({ equipment_model_id: id }, { session }),
+        db
+          .collection("claims")
+          .countDocuments({ equipment_model_id: id }, { session }),
+        db
+          .collection("claim_items")
+          .countDocuments({ equipment_model_id: id }, { session }),
+      ]);
+
+      const totalRefs = compRefs + claimRefs + itemRefs;
+      if (totalRefs > 0) {
+        throw new DomainError(
+          `Cannot delete equipment model "${existing.model_name}" because it is referenced by ${totalRefs} record(s). Deactivate it instead.`,
+          409,
+          "HAS_DEPENDENCIES",
+          true
+        );
+      }
+
+      await db.collection("equipment_models").deleteOne({ id }, { session });
+      await writeAuditLog(
+        db,
+        {
+          userId: actor.id,
+          userName: actor.full_name,
+          action: "EQUIPMENT_MODEL_DELETED",
+          recordType: "equipment_model",
+          recordId: String(id),
+          details: {
+            model_name: existing.model_name,
+            category_id: existing.category_id,
+          },
+        },
+        session
+      );
+    });
+  } finally {
+    await session.endSession();
+  }
 }
 
 // ==================== COMPONENTS ====================
@@ -904,12 +1183,69 @@ export async function updateComponent(
   await writeAuditLog(db, {
     userId: actor.id,
     userName: actor.full_name,
-    action: "COMPONENT_UPDATED",
+    action:
+      existing.status === "active" && input.status === "inactive"
+        ? "COMPONENT_DEACTIVATED"
+        : "COMPONENT_UPDATED",
     recordType: "component",
     recordId: String(id),
     details: { before: existing, after: input },
   });
   return (await getComponentById(id))!;
+}
+
+export async function deleteComponent(
+  id: number,
+  actor: UserProfile
+): Promise<void> {
+  const db = await ensureInitialized();
+  const client = await getMongoClient();
+  const session = client.startSession();
+
+  try {
+    await session.withTransaction(async () => {
+      const existing = await db
+        .collection<ComponentRecord>("components")
+        .findOne({ id }, { session, projection: { _id: 0 } });
+      if (!existing) {
+        throw new DomainError("Component not found", 404, "NOT_FOUND");
+      }
+
+      const [allocCount, claimItemCount] = await Promise.all([
+        db
+          .collection("yearly_allocations")
+          .countDocuments({ component_id: id }, { session }),
+        db
+          .collection("claim_items")
+          .countDocuments({ component_id: id }, { session }),
+      ]);
+
+      if (allocCount > 0 || claimItemCount > 0) {
+        throw new DomainError(
+          `Cannot delete component "${existing.code} — ${existing.name}" because it is linked to ${allocCount} yearly allocation(s) and ${claimItemCount} claim item(s). Deactivate it instead.`,
+          409,
+          "HAS_DEPENDENCIES",
+          true
+        );
+      }
+
+      await db.collection("components").deleteOne({ id }, { session });
+      await writeAuditLog(
+        db,
+        {
+          userId: actor.id,
+          userName: actor.full_name,
+          action: "COMPONENT_DELETED",
+          recordType: "component",
+          recordId: String(id),
+          details: { code: existing.code, name: existing.name },
+        },
+        session
+      );
+    });
+  } finally {
+    await session.endSession();
+  }
 }
 
 // ==================== YEARLY ALLOCATIONS ====================
@@ -1135,6 +1471,81 @@ export async function updateYearlyAllocation(
     existing.component_id,
     existing.year
   ))!;
+}
+
+export async function deleteYearlyAllocation(
+  id: number,
+  actor: UserProfile
+): Promise<void> {
+  const db = await ensureInitialized();
+  const client = await getMongoClient();
+  const session = client.startSession();
+
+  try {
+    await session.withTransaction(async () => {
+      const existing = await db
+        .collection<AllocationDoc>("yearly_allocations")
+        .findOneAndUpdate(
+          { id },
+          { $set: { updated_at: nowIso() } },
+          { session, returnDocument: "before", projection: { _id: 0 } }
+        );
+
+      if (!existing) {
+        throw new DomainError("Yearly allocation not found", 404, "NOT_FOUND");
+      }
+
+      const yearClaims = await db
+        .collection<{ id: number }>("claims")
+        .find(
+          { claim_year: existing.year },
+          { session, projection: { _id: 0, id: 1 } }
+        )
+        .toArray();
+      const yearClaimIds = yearClaims.map((c) => c.id);
+
+      const dependentItems =
+        yearClaimIds.length > 0
+          ? await db.collection("claim_items").countDocuments(
+              {
+                component_id: existing.component_id,
+                claim_id: { $in: yearClaimIds },
+              },
+              { session }
+            )
+          : 0;
+
+      if (dependentItems > 0) {
+        throw new DomainError(
+          `Cannot delete yearly allocation for ${existing.year} because ${dependentItems} claim record(s) depend on it.`,
+          409,
+          "HAS_DEPENDENCIES",
+          false
+        );
+      }
+
+      await db.collection("yearly_allocations").deleteOne({ id }, { session });
+      await writeAuditLog(
+        db,
+        {
+          userId: actor.id,
+          userName: actor.full_name,
+          action: "ALLOCATION_DELETED",
+          recordType: "yearly_allocation",
+          recordId: String(id),
+          details: {
+            component_id: existing.component_id,
+            year: existing.year,
+            yearly_quantity: existing.yearly_quantity,
+            source_balance: existing.source_balance,
+          },
+        },
+        session
+      );
+    });
+  } finally {
+    await session.endSession();
+  }
 }
 
 // ==================== CLAIMS (ATOMIC MONGODB TRANSACTIONS & AUDITABLE CORRECTIONS) ====================
@@ -1402,29 +1813,54 @@ export async function correctOrCancelClaimAtomic(
 
   try {
     await session.withTransaction(async () => {
-      const existing = await getClaimById(claimId);
-      if (!existing) throw new Error("Claim record not found.");
-      if (existing.items.length === 0) throw new Error("Claim has no line items.");
-      const item = existing.items[0];
+      const existingClaim = await db
+        .collection<Omit<ClaimRecord, "items" | "created_by_name">>("claims")
+        .findOne({ id: claimId }, { session, projection: { _id: 0 } });
+      if (!existingClaim) {
+        throw new DomainError("Claim record not found.", 404, "NOT_FOUND");
+      }
+
+      const existingItems = await db
+        .collection<{
+          id: number;
+          claim_id: number;
+          component_id: number;
+          claim_type: ClaimType;
+          quantity: number;
+          unit_price_snapshot: number;
+          total_amount: number;
+        }>("claim_items")
+        .find({ claim_id: claimId }, { session, projection: { _id: 0 } })
+        .sort({ id: 1 })
+        .toArray();
+
+      if (existingItems.length === 0) {
+        throw new DomainError("Claim has no line items.", 400, "INVALID_CLAIM");
+      }
+      const item = existingItems[0];
 
       if (input.action === "cancel") {
-        if (existing.status === "cancelled") {
-          throw new Error("Claim is already cancelled.");
-        }
         const ts = nowIso();
-        await db.collection("claims").updateOne(
-          { id: claimId },
-          {
-            $set: {
-              status: "cancelled",
-              cancelled_by: actor.id,
-              cancelled_at: ts,
-              cancellation_reason: input.reason,
-              updated_at: ts,
+        // Conditional atomic update guarantees repeated or concurrent cancellations never execute twice.
+        const cancelledClaim = await db
+          .collection<Omit<ClaimRecord, "items" | "created_by_name">>("claims")
+          .findOneAndUpdate(
+            { id: claimId, status: "active" },
+            {
+              $set: {
+                status: "cancelled",
+                cancelled_by: actor.id,
+                cancelled_at: ts,
+                cancellation_reason: input.reason,
+                updated_at: ts,
+              },
             },
-          },
-          { session }
-        );
+            { session, returnDocument: "before", projection: { _id: 0 } }
+          );
+
+        if (!cancelledClaim) {
+          throw new DomainError("Claim is already cancelled.", 409, "ALREADY_CANCELLED");
+        }
 
         await writeAuditLog(
           db,
@@ -1435,11 +1871,11 @@ export async function correctOrCancelClaimAtomic(
             recordType: "claim",
             recordId: String(claimId),
             details: {
-              reference: existing.reference,
+              reference: cancelledClaim.reference,
               reason: input.reason,
               restored_quantity: item.quantity,
               component_id: item.component_id,
-              claim_year: existing.claim_year,
+              claim_year: cancelledClaim.claim_year,
             },
           },
           session
@@ -1447,10 +1883,10 @@ export async function correctOrCancelClaimAtomic(
         return;
       }
 
-      if (existing.status === "cancelled") {
-        throw new Error("Cannot correct a cancelled claim.");
+      if (existingClaim.status === "cancelled") {
+        throw new DomainError("Cannot correct a cancelled claim.", 409, "ALREADY_CANCELLED");
       }
-      const nextDate = input.claim_date ?? existing.claim_date;
+      const nextDate = input.claim_date ?? existingClaim.claim_date;
       const nextYear = extractClaimYear(nextDate);
       const nextType = input.claim_type ?? item.claim_type;
       const nextQty = input.quantity ?? item.quantity;
@@ -1519,7 +1955,7 @@ export async function correctOrCancelClaimAtomic(
           $set: {
             claim_date: nextDate,
             claim_year: nextYear,
-            notes: input.notes !== undefined ? input.notes : existing.notes,
+            notes: input.notes !== undefined ? input.notes : existingClaim.notes,
             updated_at: nowIso(),
           },
         },
@@ -1548,10 +1984,10 @@ export async function correctOrCancelClaimAtomic(
           recordType: "claim",
           recordId: String(claimId),
           details: {
-            reference: existing.reference,
+            reference: existingClaim.reference,
             reason: input.reason,
             before: {
-              claim_date: existing.claim_date,
+              claim_date: existingClaim.claim_date,
               claim_type: item.claim_type,
               quantity: item.quantity,
               unit_price_snapshot: item.unit_price_snapshot,
@@ -2001,6 +2437,18 @@ export async function recordLoginAudit(user: UserProfile): Promise<void> {
     userId: user.id,
     userName: user.full_name,
     action: "USER_LOGIN",
+    recordType: "profile",
+    recordId: String(user.id),
+    details: { email: user.email, role: user.role },
+  });
+}
+
+export async function recordLogoutAudit(user: UserProfile): Promise<void> {
+  const db = await ensureInitialized();
+  await writeAuditLog(db, {
+    userId: user.id,
+    userName: user.full_name,
+    action: "USER_LOGOUT",
     recordType: "profile",
     recordId: String(user.id),
     details: { email: user.email, role: user.role },

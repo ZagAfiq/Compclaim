@@ -33,7 +33,10 @@ export async function getMongoClient(): Promise<MongoClient> {
   if (!globalThis.__compclaimMongoClientPromise) {
     const client = new MongoClient(uri, {
       maxPoolSize: 10,
-      serverSelectionTimeoutMS: 8000,
+      serverSelectionTimeoutMS: 10000,
+      connectTimeoutMS: 10000,
+      autoSelectFamily: false,
+      family: 4,
     });
     globalThis.__compclaimMongoClientPromise = client.connect().catch((err) => {
       globalThis.__compclaimMongoClientPromise = undefined;

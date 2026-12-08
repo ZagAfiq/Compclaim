@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
-import { Edit2, Plus } from "lucide-react";
+import { Edit2, Plus, Trash2 } from "lucide-react";
 import { AppShell } from "./AppShell";
 import { Badge, Button, Card, Input, Modal, Select } from "./ui";
 import {
@@ -48,6 +48,12 @@ export function AllocationsClient({
   });
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  const [deleteTarget, setDeleteTarget] =
+    useState<YearlyAllocationRecord | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
 
   const filtered = useMemo(() => {
     return allocations.filter((a) => {
@@ -121,8 +127,36 @@ export function AllocationsClient({
       setSelectedYear(nextYear);
       await refreshAllocations(nextYear);
       setModalOpen(false);
+      setFeedback(
+        editing
+          ? `Yearly allocation updated for ${nextYear}.`
+          : `Yearly allocation created for ${nextYear}.`
+      );
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function confirmDelete() {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/allocations/${deleteTarget.id}`, {
+        method: "DELETE",
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setDeleteError(json.error || "Failed to delete allocation");
+        return;
+      }
+      const label = `${deleteTarget.component_code || ""} (${deleteTarget.year})`;
+      setDeleteTarget(null);
+      await refreshAllocations(selectedYear);
+      setFeedback(`Deleted unused yearly allocation for ${label}.`);
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -145,6 +179,18 @@ export function AllocationsClient({
       }
     >
       <div className="space-y-4">
+        {feedback && (
+          <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-800">
+            <span>{feedback}</span>
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              className="text-emerald-600 hover:text-emerald-900"
+            >
+              ✕
+            </button>
+          </div>
+        )}
         <Card className="p-4">
           <div className="flex flex-wrap items-end gap-4">
             <div className="w-36">
@@ -196,7 +242,7 @@ export function AllocationsClient({
                   <th className="px-4 py-3 text-right">Total Claimed</th>
                   <th className="px-4 py-3 text-right">Remaining</th>
                   <th className="px-4 py-3 text-right">Utilization</th>
-                  {isAdmin && <th className="px-4 py-3 text-right">Edit</th>}
+                  {isAdmin && <th className="px-4 py-3 text-right">Actions</th>}
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100">
@@ -267,13 +313,27 @@ export function AllocationsClient({
                       </td>
                       {isAdmin && (
                         <td className="px-4 py-3 text-right">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => openEdit(a)}
-                          >
-                            <Edit2 className="h-3.5 w-3.5" />
-                          </Button>
+                          <div className="inline-flex gap-1.5">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => openEdit(a)}
+                              title="Edit Allocation"
+                            >
+                              <Edit2 className="h-3.5 w-3.5" />
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              onClick={() => {
+                                setDeleteError(null);
+                                setDeleteTarget(a);
+                              }}
+                              title="Delete Unused Allocation"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
                         </td>
                       )}
                     </tr>
@@ -364,6 +424,53 @@ export function AllocationsClient({
             </Button>
           </div>
         </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(deleteTarget)}
+        title="Delete Yearly Allocation"
+        onClose={() => !deleting && setDeleteTarget(null)}
+      >
+        {deleteTarget && (
+          <div className="space-y-4 text-sm">
+            {deleteError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-700">
+                {deleteError}
+              </div>
+            )}
+            <p className="text-slate-700">
+              Are you sure you want to permanently delete the{" "}
+              <strong>{deleteTarget.year}</strong> allocation for{" "}
+              <strong>
+                {deleteTarget.component_code} — {deleteTarget.component_name}
+              </strong>
+              ?
+            </p>
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+              Deletion is permitted only when no claim records (active or
+              cancelled) exist for this component in {deleteTarget.year}. This
+              action will be recorded in the audit log.
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="danger"
+                disabled={deleting}
+                onClick={confirmDelete}
+              >
+                {deleting ? "Deleting..." : "Confirm Delete"}
+              </Button>
+            </div>
+          </div>
+        )}
       </Modal>
     </AppShell>
   );

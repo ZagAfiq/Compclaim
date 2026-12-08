@@ -66,6 +66,8 @@ export function ImportClient({
   } | null>(null);
   const [extractError, setExtractError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [clearModalOpen, setClearModalOpen] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
 
   function autoMapHeaders(cols: string[], type: ImportType) {
     const find = (patterns: string[]) =>
@@ -295,6 +297,22 @@ export function ImportClient({
   function removePreviewRow(rowNumber: number) {
     if (!evaluatedRows) return;
     setEvaluatedRows(evaluatedRows.filter((r) => r.rowNumber !== rowNumber));
+    setFeedback(`Removed staged row #${rowNumber} from preview.`);
+  }
+
+  function clearStagedPreview() {
+    setFileName("");
+    setHeaders([]);
+    setRawRecords([]);
+    setMapping({});
+    setEvaluatedRows(null);
+    setAmbiguousColumnWarning(false);
+    setExtractError(null);
+    setCommitResult(null);
+    setClearModalOpen(false);
+    setFeedback(
+      "Cleared uncommitted import preview and staged file. Committed import batches remain intact."
+    );
   }
 
   function updateRowComponentMapping(rowNumber: number, compId: number) {
@@ -330,6 +348,18 @@ export function ImportClient({
       }
     >
       <div className="space-y-6">
+        {feedback && (
+          <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-800">
+            <span>{feedback}</span>
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              className="text-emerald-600 hover:text-emerald-900"
+            >
+              ✕
+            </button>
+          </div>
+        )}
         <Card className="p-5">
           <div className="grid gap-4 md:grid-cols-2">
             <Select
@@ -409,7 +439,15 @@ export function ImportClient({
                   </Select>
                 ))}
               </div>
-              <div className="mt-4 flex justify-end">
+              <div className="mt-4 flex flex-wrap justify-end gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  onClick={() => setClearModalOpen(true)}
+                  disabled={busy}
+                >
+                  Clear Staging
+                </Button>
                 <Button onClick={() => runValidation()} disabled={busy}>
                   {busy ? "Validating..." : "Validate & Preview Rows"}
                 </Button>
@@ -430,15 +468,25 @@ export function ImportClient({
                 evaluatedRows.filter((r) => r.status === "error").length
               }`}
               action={
-                <Button
-                  onClick={confirmCommit}
-                  disabled={
-                    busy ||
-                    evaluatedRows.filter((r) => r.status === "valid").length === 0
-                  }
-                >
-                  Confirm & Save Valid Rows
-                </Button>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    type="button"
+                    variant="outline"
+                    onClick={() => setClearModalOpen(true)}
+                    disabled={busy}
+                  >
+                    Clear Preview
+                  </Button>
+                  <Button
+                    onClick={confirmCommit}
+                    disabled={
+                      busy ||
+                      evaluatedRows.filter((r) => r.status === "valid").length === 0
+                    }
+                  >
+                    Confirm & Save Valid Rows
+                  </Button>
+                </div>
               }
             />
             <div className="overflow-x-auto">
@@ -606,6 +654,37 @@ export function ImportClient({
           </div>
         </Card>
       </div>
+
+      {clearModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-navy-950/50 p-4 backdrop-blur-[1px]">
+          <div className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-xl">
+            <h3 className="text-base font-semibold text-navy-900">
+              Clear Uncommitted Import Preview
+            </h3>
+            <p className="mt-2 text-xs text-slate-600">
+              This removes all staged rows and uploaded file mappings from the
+              preview. Previously committed import batches and claims will not
+              be affected.
+            </p>
+            <div className="mt-4 flex justify-end gap-2">
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => setClearModalOpen(false)}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="button"
+                variant="danger"
+                onClick={clearStagedPreview}
+              >
+                Confirm Clear
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
     </AppShell>
   );
 }

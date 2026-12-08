@@ -6,7 +6,7 @@ import {
   getSettings,
 } from "@/lib/db";
 import { updateClaimSchema } from "@/lib/validators";
-import { handleApiError } from "@/lib/api-utils";
+import { handleApiError, parsePositiveIntId } from "@/lib/api-utils";
 
 export async function GET(
   _req: NextRequest,
@@ -15,7 +15,8 @@ export async function GET(
   try {
     const user = await requireUser();
     const { id } = await context.params;
-    const claim = await getClaimById(Number(id));
+    const claimId = parsePositiveIntId(id, "claim ID");
+    const claim = await getClaimById(claimId);
     if (!claim) {
       return NextResponse.json({ error: "Claim not found" }, { status: 404 });
     }
@@ -40,7 +41,7 @@ export async function PATCH(
   try {
     const user = await requireUser();
     const { id } = await context.params;
-    const claimId = Number(id);
+    const claimId = parsePositiveIntId(id, "claim ID");
     const existing = await getClaimById(claimId);
     if (!existing) {
       return NextResponse.json({ error: "Claim not found" }, { status: 404 });

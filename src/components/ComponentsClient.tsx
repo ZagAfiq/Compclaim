@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
-import { Edit2, Plus, Search } from "lucide-react";
+import { Edit2, Plus, Search, Trash2 } from "lucide-react";
 import { AppShell } from "./AppShell";
 import { Badge, Button, Card, Input, Modal, Select } from "./ui";
 import { formatRM } from "@/lib/calculations";
@@ -67,6 +67,18 @@ export function ComponentsClient({
 
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  const [deleteTarget, setDeleteTarget] = useState<{
+    kind: "component" | "category" | "model";
+    id: number;
+    label: string;
+    status: EntityStatus;
+    payload: Record<string, unknown>;
+  } | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [canDeactivateInstead, setCanDeactivateInstead] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
 
   const filteredComponents = useMemo(() => {
     return components.filter((c) => {
@@ -250,6 +262,68 @@ export function ComponentsClient({
     }
   }
 
+  async function confirmMasterDelete() {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
+    setCanDeactivateInstead(false);
+    setFeedback(null);
+    try {
+      const endpoint =
+        deleteTarget.kind === "component"
+          ? `/api/components/${deleteTarget.id}`
+          : deleteTarget.kind === "category"
+          ? `/api/categories/${deleteTarget.id}`
+          : `/api/equipment-models/${deleteTarget.id}`;
+
+      const res = await fetch(endpoint, { method: "DELETE" });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setDeleteError(json.error || "Failed to delete record");
+        setCanDeactivateInstead(Boolean(json.canDeactivate));
+        return;
+      }
+      const label = deleteTarget.label;
+      setDeleteTarget(null);
+      await reloadAll();
+      setFeedback(`Deleted "${label}".`);
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  async function deactivateMasterRecord() {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
+    setFeedback(null);
+    try {
+      const endpoint =
+        deleteTarget.kind === "component"
+          ? `/api/components/${deleteTarget.id}`
+          : deleteTarget.kind === "category"
+          ? `/api/categories/${deleteTarget.id}`
+          : `/api/equipment-models/${deleteTarget.id}`;
+
+      const res = await fetch(endpoint, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ...deleteTarget.payload, status: "inactive" }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setDeleteError(json.error || "Failed to deactivate record");
+        return;
+      }
+      const label = deleteTarget.label;
+      setDeleteTarget(null);
+      await reloadAll();
+      setFeedback(`Deactivated "${label}" while preserving dependent records.`);
+    } finally {
+      setDeleting(false);
+    }
+  }
+
   return (
     <AppShell
       user={user}
@@ -278,6 +352,18 @@ export function ComponentsClient({
       }
     >
       <div className="space-y-4">
+        {feedback && (
+          <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-800">
+            <span>{feedback}</span>
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              className="text-emerald-600 hover:text-emerald-900"
+            >
+              ✕
+            </button>
+          </div>
+        )}
         {/* Sub-tabs */}
         <div className="flex flex-wrap gap-2 border-b border-slate-200 pb-3">
           <button
@@ -380,13 +466,38 @@ export function ComponentsClient({
                       </td>
                       {isAdmin && (
                         <td className="px-4 py-3 text-right">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => openEditComponent(c)}
-                          >
-                            <Edit2 className="h-3.5 w-3.5" /> Edit
-                          </Button>
+                          <div className="inline-flex gap-1.5">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => openEditComponent(c)}
+                            >
+                              <Edit2 className="h-3.5 w-3.5" /> Edit
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              onClick={() => {
+                                setDeleteError(null);
+                                setCanDeactivateInstead(false);
+                                setDeleteTarget({
+                                  kind: "component",
+                                  id: c.id,
+                                  label: `${c.code} — ${c.name}`,
+                                  status: c.status,
+                                  payload: {
+                                    code: c.code,
+                                    name: c.name,
+                                    category_id: c.category_id,
+                                    default_unit_price: c.default_unit_price,
+                                  },
+                                });
+                              }}
+                              title="Delete or Deactivate Component"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
                         </td>
                       )}
                     </tr>
@@ -425,13 +536,36 @@ export function ComponentsClient({
                       </td>
                       {isAdmin && (
                         <td className="px-4 py-3 text-right">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => openEditCategory(cat)}
-                          >
-                            <Edit2 className="h-3.5 w-3.5" /> Edit
-                          </Button>
+                          <div className="inline-flex gap-1.5">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => openEditCategory(cat)}
+                            >
+                              <Edit2 className="h-3.5 w-3.5" /> Edit
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              onClick={() => {
+                                setDeleteError(null);
+                                setCanDeactivateInstead(false);
+                                setDeleteTarget({
+                                  kind: "category",
+                                  id: cat.id,
+                                  label: cat.name,
+                                  status: cat.status,
+                                  payload: {
+                                    name: cat.name,
+                                    description: cat.description,
+                                  },
+                                });
+                              }}
+                              title="Delete or Deactivate Category"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
                         </td>
                       )}
                     </tr>
@@ -476,13 +610,37 @@ export function ComponentsClient({
                       </td>
                       {isAdmin && (
                         <td className="px-4 py-3 text-right">
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            onClick={() => openEditModel(m)}
-                          >
-                            <Edit2 className="h-3.5 w-3.5" /> Edit
-                          </Button>
+                          <div className="inline-flex gap-1.5">
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => openEditModel(m)}
+                            >
+                              <Edit2 className="h-3.5 w-3.5" /> Edit
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              onClick={() => {
+                                setDeleteError(null);
+                                setCanDeactivateInstead(false);
+                                setDeleteTarget({
+                                  kind: "model",
+                                  id: m.id,
+                                  label: m.model_name,
+                                  status: m.status,
+                                  payload: {
+                                    model_name: m.model_name,
+                                    category_id: m.category_id,
+                                    is_ber_model: m.is_ber_model,
+                                  },
+                                });
+                              }}
+                              title="Delete or Deactivate Equipment Model"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </Button>
+                          </div>
                         </td>
                       )}
                     </tr>
@@ -694,6 +852,66 @@ export function ComponentsClient({
             </Button>
           </div>
         </form>
+      </Modal>
+
+      {/* Delete / Deactivate Confirmation Modal */}
+      <Modal
+        open={Boolean(deleteTarget)}
+        title={`Delete ${
+          deleteTarget?.kind === "component"
+            ? "Component"
+            : deleteTarget?.kind === "category"
+            ? "Category"
+            : "Equipment Model"
+        }`}
+        onClose={() => !deleting && setDeleteTarget(null)}
+      >
+        {deleteTarget && (
+          <div className="space-y-4 text-sm">
+            {deleteError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-700">
+                {deleteError}
+              </div>
+            )}
+            <p className="text-slate-700">
+              Are you sure you want to permanently delete{" "}
+              <strong>{deleteTarget.label}</strong>?
+            </p>
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+              Hard deletion succeeds only when no dependent records exist. If
+              this record is referenced by allocations, models, or claims, you
+              can deactivate it instead.
+            </div>
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+              >
+                Cancel
+              </Button>
+              {canDeactivateInstead && deleteTarget.status === "active" && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={deleting}
+                  onClick={deactivateMasterRecord}
+                >
+                  {deleting ? "Deactivating..." : "Deactivate Instead"}
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="danger"
+                disabled={deleting}
+                onClick={confirmMasterDelete}
+              >
+                {deleting ? "Deleting..." : "Confirm Delete"}
+              </Button>
+            </div>
+          </div>
+        )}
       </Modal>
     </AppShell>
   );

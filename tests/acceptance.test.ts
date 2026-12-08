@@ -22,6 +22,8 @@ import {
   verifySessionToken,
 } from "../src/lib/auth";
 import { getMongoClient } from "../src/lib/mongodb";
+import { parsePositiveIntId, handleApiError } from "../src/lib/api-utils";
+import { DomainError } from "../src/lib/errors";
 
 test("AC-01 to AC-07 & Section 6.2: PRD calculation and validation rules", () => {
   // AC-01: Yearly quantity 400, source balance 262 -> Yearly claimable = 138
@@ -132,4 +134,25 @@ test("MongoDB Atlas config guard rejects placeholder or missing MONGODB_URI", as
   );
   if (prev === undefined) delete process.env.MONGODB_URI;
   else process.env.MONGODB_URI = prev;
+});
+
+test("CR-02: ID validation and DomainError API response formatting", async () => {
+  assert.equal(parsePositiveIntId("1"), 1);
+  assert.equal(parsePositiveIntId("42", "component ID"), 42);
+
+  for (const bad of ["0", "-5", "abc", "1.5", ""]) {
+    assert.throws(() => parsePositiveIntId(bad, "record ID"), DomainError);
+  }
+
+  const depErr = new DomainError(
+    "Cannot delete referenced record.",
+    409,
+    "HAS_DEPENDENCIES",
+    true
+  );
+  const res = handleApiError(depErr);
+  assert.equal(res.status, 409);
+  const body = await res.json();
+  assert.equal(body.code, "HAS_DEPENDENCIES");
+  assert.equal(body.canDeactivate, true);
 });

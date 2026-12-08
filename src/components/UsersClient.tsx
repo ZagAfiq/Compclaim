@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useState } from "react";
-import { Edit2, Plus } from "lucide-react";
+import { Edit2, Plus, Trash2 } from "lucide-react";
 import { AppShell } from "./AppShell";
 import { Badge, Button, Card, Input, Modal, Select } from "./ui";
 import type { UserProfile, UserRole } from "@/lib/types";
@@ -25,6 +25,12 @@ export function UsersClient({
   });
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+
+  const [deleteTarget, setDeleteTarget] = useState<UserProfile | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [canDeactivateInstead, setCanDeactivateInstead] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [feedback, setFeedback] = useState<string | null>(null);
 
   async function refresh() {
     const res = await fetch("/api/users");
@@ -83,8 +89,63 @@ export function UsersClient({
       }
       await refresh();
       setModalOpen(false);
+      setFeedback(
+        editing
+          ? `User account "${form.full_name}" updated.`
+          : `User account "${form.full_name}" created.`
+      );
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function confirmDeleteUser() {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
+    setCanDeactivateInstead(false);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/users/${deleteTarget.id}`, {
+        method: "DELETE",
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setDeleteError(json.error || "Failed to delete user");
+        setCanDeactivateInstead(Boolean(json.canDeactivate));
+        return;
+      }
+      const name = deleteTarget.full_name;
+      setDeleteTarget(null);
+      await refresh();
+      setFeedback(`Deleted unused user account "${name}".`);
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  async function deactivateTargetUser() {
+    if (!deleteTarget || deleting) return;
+    setDeleting(true);
+    setDeleteError(null);
+    setFeedback(null);
+    try {
+      const res = await fetch(`/api/users/${deleteTarget.id}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ is_active: false }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setDeleteError(json.error || "Failed to deactivate user");
+        return;
+      }
+      const name = deleteTarget.full_name;
+      setDeleteTarget(null);
+      await refresh();
+      setFeedback(`Deactivated user account "${name}" while preserving historical attribution.`);
+    } finally {
+      setDeleting(false);
     }
   }
 
@@ -99,7 +160,20 @@ export function UsersClient({
         </Button>
       }
     >
-      <Card>
+      <div className="space-y-4">
+        {feedback && (
+          <div className="flex items-center justify-between rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-800">
+            <span>{feedback}</span>
+            <button
+              type="button"
+              onClick={() => setFeedback(null)}
+              className="text-emerald-600 hover:text-emerald-900"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+        <Card>
         <div className="overflow-x-auto">
           <table className="w-full text-left text-sm">
             <thead className="border-b border-slate-200 bg-slate-50 text-xs uppercase text-slate-500">
@@ -133,13 +207,30 @@ export function UsersClient({
                     {u.created_at}
                   </td>
                   <td className="px-4 py-3 text-right">
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      onClick={() => openEdit(u)}
-                    >
-                      <Edit2 className="h-3.5 w-3.5" /> Edit
-                    </Button>
+                    <div className="inline-flex gap-1.5">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() => openEdit(u)}
+                        title="Edit User"
+                      >
+                        <Edit2 className="h-3.5 w-3.5" /> Edit
+                      </Button>
+                      {u.id !== user.id && (
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          onClick={() => {
+                            setDeleteError(null);
+                            setCanDeactivateInstead(false);
+                            setDeleteTarget(u);
+                          }}
+                          title="Delete or Deactivate User"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                        </Button>
+                      )}
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -147,6 +238,60 @@ export function UsersClient({
           </table>
         </div>
       </Card>
+      </div>
+
+      <Modal
+        open={Boolean(deleteTarget)}
+        title="Delete User Account"
+        onClose={() => !deleting && setDeleteTarget(null)}
+      >
+        {deleteTarget && (
+          <div className="space-y-4 text-sm">
+            {deleteError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 p-3 text-xs text-red-700">
+                {deleteError}
+              </div>
+            )}
+            <p className="text-slate-700">
+              Are you sure you want to delete user{" "}
+              <strong>{deleteTarget.full_name}</strong> ({deleteTarget.email})?
+            </p>
+            <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+              Users referenced by claims, import batches, or audit logs cannot be
+              permanently deleted to preserve historical attribution, and the last
+              active Admin cannot be removed or deactivated.
+            </div>
+            <div className="flex flex-wrap justify-end gap-2 pt-2">
+              <Button
+                type="button"
+                variant="outline"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+              >
+                Cancel
+              </Button>
+              {canDeactivateInstead && deleteTarget.is_active && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={deleting}
+                  onClick={deactivateTargetUser}
+                >
+                  {deleting ? "Deactivating..." : "Deactivate Instead"}
+                </Button>
+              )}
+              <Button
+                type="button"
+                variant="danger"
+                disabled={deleting}
+                onClick={confirmDeleteUser}
+              >
+                {deleting ? "Deleting..." : "Confirm Delete"}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       <Modal
         open={modalOpen}

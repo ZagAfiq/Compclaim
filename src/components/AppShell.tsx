@@ -2,8 +2,9 @@
 
 import React, { useState } from "react";
 import Link from "next/link";
-import { usePathname, useRouter } from "next/navigation";
+import { usePathname } from "next/navigation";
 import {
+  AlertCircle,
   BarChart3,
   Calculator,
   CalendarRange,
@@ -57,17 +58,38 @@ export function AppShell({
   children: React.ReactNode;
 }) {
   const pathname = usePathname();
-  const router = useRouter();
   const [mobileOpen, setMobileOpen] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [logoutError, setLogoutError] = useState<string | null>(null);
 
   const visibleNav = NAV_ITEMS.filter(
     (item) => !item.adminOnly || user.role === "admin"
   );
 
   async function handleLogout() {
-    await fetch("/api/auth/logout", { method: "POST" });
-    router.push("/login");
-    router.refresh();
+    if (loggingOut) return;
+    setLoggingOut(true);
+    setLogoutError(null);
+    try {
+      const res = await fetch("/api/auth/logout", {
+        method: "POST",
+        cache: "no-store",
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setLogoutError(
+          data.error || "Sign out failed. Your session may still be active."
+        );
+        return;
+      }
+      window.location.assign("/login");
+    } catch {
+      setLogoutError(
+        "Network error while signing out. Please check your connection and try again."
+      );
+    } finally {
+      setLoggingOut(false);
+    }
   }
 
   const sidebarContent = (
@@ -128,11 +150,13 @@ export function AppShell({
           </div>
         </div>
         <button
+          type="button"
           onClick={handleLogout}
-          className="flex w-full items-center justify-center gap-2 rounded-lg border border-navy-700 bg-navy-800/70 px-3 py-1.5 text-xs font-medium text-navy-100 hover:bg-navy-700 hover:text-white"
+          disabled={loggingOut}
+          className="flex w-full items-center justify-center gap-2 rounded-lg border border-navy-700 bg-navy-800/70 px-3 py-1.5 text-xs font-medium text-navy-100 hover:bg-navy-700 hover:text-white disabled:cursor-not-allowed disabled:opacity-50"
         >
           <LogOut className="h-3.5 w-3.5" />
-          Sign Out
+          {loggingOut ? "Signing Out..." : "Sign Out"}
         </button>
       </div>
     </div>
@@ -154,6 +178,7 @@ export function AppShell({
             <button
               onClick={() => setMobileOpen(false)}
               className="absolute right-3 top-3 rounded-md p-1 text-navy-200 hover:bg-navy-800"
+              aria-label="Close navigation"
             >
               <X className="h-5 w-5" />
             </button>
@@ -183,11 +208,41 @@ export function AppShell({
                 )}
               </div>
             </div>
-            {actions && <div className="flex items-center gap-2">{actions}</div>}
+            <div className="flex flex-wrap items-center gap-2">
+              {actions}
+              <button
+                type="button"
+                onClick={handleLogout}
+                disabled={loggingOut}
+                aria-label="Sign Out"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 hover:text-navy-900 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                <span>{loggingOut ? "Signing Out..." : "Sign Out"}</span>
+              </button>
+            </div>
           </div>
         </header>
 
         <main className="mx-auto w-full max-w-7xl flex-1 p-4 sm:p-6">
+          {logoutError && (
+            <div
+              role="alert"
+              className="mb-4 flex items-center justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-700"
+            >
+              <div className="flex items-center gap-2">
+                <AlertCircle className="h-4 w-4 shrink-0" />
+                <span>{logoutError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setLogoutError(null)}
+                className="text-red-500 hover:text-red-700"
+              >
+                ✕
+              </button>
+            </div>
+          )}
           {children}
         </main>
       </div>
